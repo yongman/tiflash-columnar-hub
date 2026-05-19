@@ -18,7 +18,7 @@ use clap::{App, Arg};
 use cloud_encryption::MasterKey;
 use grpcio::EnvBuilder;
 use kvengine::{
-    dfs::Dfs,
+    dfs::{DFSConfig, Dfs, InMemFs, S3Fs},
     ia::util::IaConfig,
     table::{
         columnar::ColumnarFileCacheConfig,
@@ -33,7 +33,7 @@ use pd_client::{Config as PdConfig, PdClient, RpcClient};
 use security::{SecurityConfig, SecurityManager};
 use serde::{Deserialize, Serialize};
 use tikv_util::{
-    config::{AbsoluteOrPercentSize, ReadableSize},
+    config::AbsoluteOrPercentSize,
     sys::disk::get_disks_stats,
 };
 
@@ -105,6 +105,13 @@ struct ConfigFile {
     storage: StorageConfig,
     server: ServerConfig,
     raftstore: RaftstoreConfig,
+    dfs: DFSConfig,
+    ia: IaConfig,
+    vector_index: VectorIndexConfig,
+    columnar_file_cache: ColumnarFileCacheConfig,
+    fts_cache: FtsCacheConfig,
+    fts_delta_cache: FtsDeltaCacheConfig,
+    block_cache_size: AbsoluteOrPercentSize,
 }
 
 #[derive(Serialize)]
@@ -143,6 +150,65 @@ fn load_config(path: Option<&OsStr>) -> ConfigFile {
             panic!("invalid configuration file {}: {}", path.display(), err);
         })
     })
+}
+
+fn build_dfs(config: &ConfigFile, pd_client: Arc<dyn PdClient>) -> Arc<dyn Dfs> {
+    let dfs_conf = &config.dfs;
+    let dfs_s3_bucket = std::env::var("DFS_S3_BUCKET").unwrap_or_default();
+
+    if dfs_conf.s3_endpoint == "memory" {
+        info!("TiFlash Columnar Hub uses in-memory DFS backend");
+        Arc::new(InMemFs::new())
+    } else if dfs_conf.s3_endpoint == "local"
+        || (dfs_conf.s3_bucket.is_empty()
+            && dfs_conf.s3_endpoint.is_empty()
+            && dfs_s3_bucket.is_empty())
+    {
+        info!("TiFlash Columnar Hub uses builtin DFS backend");
+        Arc::new(BuiltinDfs::new(pd_client))
+    } else if dfs_conf.s3_bucket.is_empty()
+        && dfs_conf.s3_endpoint.is_empty()
+        && !dfs_s3_bucket.is_empty()
+    {
+        let dfs_prefix = std::env::var("DFS_PREFIX").unwrap_or_default();
+        let dfs_s3_endpoint = std::env::var("DFS_S3_ENDPOINT").unwrap_or_default();
+        let dfs_s3_key_id = std::env::var("DFS_S3_KEY_ID").unwrap_or_default();
+        let dfs_s3_secret_key = std::env::var("DFS_S3_SECRET_KEY").unwrap_or_default();
+        let dfs_s3_region = std::env::var("DFS_S3_REGION").unwrap_or_default();
+        info!(
+            "TiFlash Columnar Hub uses env-overridden S3 DFS backend";
+            "endpoint" => &dfs_s3_endpoint,
+            "bucket" => &dfs_s3_bucket,
+            "prefix" => &dfs_prefix,
+        );
+        Arc::new(S3Fs::new(
+            dfs_prefix,
+            dfs_s3_endpoint,
+            dfs_s3_key_id,
+            dfs_s3_secret_key,
+            dfs_s3_region,
+            dfs_s3_bucket,
+            config.dfs.conn_options.clone(),
+            true,
+        ))
+    } else {
+        info!(
+            "TiFlash Columnar Hub uses configured S3 DFS backend";
+            "endpoint" => &dfs_conf.s3_endpoint,
+            "bucket" => &dfs_conf.s3_bucket,
+            "prefix" => &dfs_conf.prefix,
+        );
+        Arc::new(S3Fs::new(
+            dfs_conf.prefix.clone(),
+            dfs_conf.s3_endpoint.clone(),
+            dfs_conf.s3_key_id.clone(),
+            dfs_conf.s3_secret_key.clone(),
+            dfs_conf.s3_region.clone(),
+            dfs_conf.s3_bucket.clone(),
+            dfs_conf.conn_options.clone(),
+            true,
+        ))
+    }
 }
 
 fn overwrite_config_with_cmd_args(config: &mut ConfigFile, matches: &clap::ArgMatches<'_>) -> bool {
@@ -833,6 +899,7 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
     let mut config = load_config(matches.value_of_os("config"));
     let init_only = overwrite_config_with_cmd_args(&mut config, &matches);
     config.security.override_from_env();
+    config.dfs.override_from_env();
     config.pd.validate().unwrap();
 
     if matches.is_present("config-check") {
@@ -844,7 +911,7 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
     let env = Arc::new(EnvBuilder::new().cq_count(1).name_prefix("pd").build());
     let pd_client: Arc<dyn PdClient> =
         Arc::new(RpcClient::new(&config.pd, Some(env), security_mgr).unwrap());
-    let dfs: Arc<dyn Dfs> = Arc::new(BuiltinDfs::new(pd_client.clone()));
+    let dfs = build_dfs(&config, pd_client.clone());
     let master_key = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(config.security.new_master_key())
@@ -908,12 +975,12 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
             txn_chunk_mgr,
         },
         &data_dir,
-        &IaConfig::default(),
-        VectorIndexConfig::default(),
-        ColumnarFileCacheConfig::default(),
-        FtsCacheConfig::default(),
-        FtsDeltaCacheConfig::default(),
-        AbsoluteOrPercentSize::Abs(ReadableSize(0)),
+        &config.ia,
+        config.vector_index.clone(),
+        config.columnar_file_cache.clone(),
+        config.fts_cache.clone(),
+        config.fts_delta_cache.clone(),
+        config.block_cache_size,
     );
     let hub = ColumnarHub::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     ffi::{CStr, OsStr},
-    fs,
+    fs, io,
     os::raw::{c_char, c_int},
     path::{Path, PathBuf},
     process,
@@ -33,7 +33,8 @@ use pd_client::{Config as PdConfig, PdClient, RpcClient};
 use security::{SecurityConfig, SecurityManager};
 use serde::{Deserialize, Serialize};
 use tikv_util::{
-    config::AbsoluteOrPercentSize,
+    config::{AbsoluteOrPercentSize, LogFormat, ReadableSize},
+    logger,
     sys::disk::get_disks_stats,
 };
 
@@ -97,6 +98,48 @@ struct RaftstoreConfig {
     apply_low_priority_pool_size: usize,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct HubLogFileConfig {
+    filename: String,
+    max_size: u64,
+    max_days: u64,
+    max_backups: usize,
+}
+
+impl Default for HubLogFileConfig {
+    fn default() -> Self {
+        Self {
+            filename: String::new(),
+            max_size: 300,
+            max_days: 0,
+            max_backups: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct HubLogConfig {
+    level: String,
+    txn_info_logging: bool,
+    format: LogFormat,
+    enable_timestamp: bool,
+    file: HubLogFileConfig,
+}
+
+impl Default for HubLogConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_owned(),
+            txn_info_logging: true,
+            format: LogFormat::Text,
+            enable_timestamp: true,
+            file: HubLogFileConfig::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct ConfigFile {
@@ -112,6 +155,23 @@ struct ConfigFile {
     fts_cache: FtsCacheConfig,
     fts_delta_cache: FtsDeltaCacheConfig,
     block_cache_size: AbsoluteOrPercentSize,
+    log: HubLogConfig,
+    log_level: String,
+    log_file: String,
+    log_format: Option<LogFormat>,
+    log_rotation_size: ReadableSize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ResolvedHubLogConfig {
+    level: slog::Level,
+    filename: String,
+    format: LogFormat,
+    enable_timestamp: bool,
+    txn_info_logging: bool,
+    max_size: u64,
+    max_days: u64,
+    max_backups: usize,
 }
 
 #[derive(Serialize)]
@@ -212,6 +272,14 @@ fn build_dfs(config: &ConfigFile, pd_client: Arc<dyn PdClient>) -> Arc<dyn Dfs> 
 }
 
 fn overwrite_config_with_cmd_args(config: &mut ConfigFile, matches: &clap::ArgMatches<'_>) -> bool {
+    if let Some(level) = matches.value_of("log-level") {
+        config.log.level = level.to_owned();
+        config.log_level.clear();
+    }
+    if let Some(file) = matches.value_of("log-file") {
+        config.log.file.filename = file.to_owned();
+        config.log_file.clear();
+    }
     if let Some(data_dir) = matches.value_of("data-dir") {
         config.storage.data_dir = data_dir.to_owned();
     }
@@ -275,6 +343,126 @@ fn overwrite_config_with_cmd_args(config: &mut ConfigFile, matches: &clap::ArgMa
     matches.is_present("init-only")
 }
 
+fn resolve_hub_log_config(config: &ConfigFile) -> ResolvedHubLogConfig {
+    let default_log = HubLogConfig::default();
+    let default_log_file = HubLogFileConfig::default();
+
+    let level = if config.log.level == default_log.level && !config.log_level.is_empty() {
+        logger::get_level_by_string(&config.log_level).unwrap_or(slog::Level::Info)
+    } else {
+        logger::get_level_by_string(&config.log.level).unwrap_or(slog::Level::Info)
+    };
+
+    let filename = if config.log.file.filename.is_empty() && !config.log_file.is_empty() {
+        config.log_file.clone()
+    } else {
+        config.log.file.filename.clone()
+    };
+
+    let format = if matches!(config.log.format, LogFormat::Text) {
+        config.log_format.unwrap_or(LogFormat::Text)
+    } else {
+        config.log.format
+    };
+
+    let max_size = if config.log.file.max_size == default_log_file.max_size
+        && config.log_rotation_size.0 > 0
+    {
+        config.log_rotation_size.as_mb()
+    } else {
+        config.log.file.max_size
+    };
+
+    ResolvedHubLogConfig {
+        level,
+        filename,
+        format,
+        enable_timestamp: config.log.enable_timestamp,
+        txn_info_logging: config.log.txn_info_logging,
+        max_size,
+        max_days: config.log.file.max_days,
+        max_backups: config.log.file.max_backups,
+    }
+}
+
+fn rename_log_by_timestamp(path: &Path) -> io::Result<PathBuf> {
+    let mut rotated = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let mut file_name = path.file_stem().unwrap_or_default().to_os_string();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    file_name.push(format!("-{}", ts));
+    if let Some(ext) = path.extension() {
+        file_name.push(".");
+        file_name.push(ext);
+    }
+    rotated.push(file_name);
+    Ok(rotated)
+}
+
+fn init_hub_logger(config: &ConfigFile) {
+    let log_config = resolve_hub_log_config(config);
+    logger::set_txn_info_logging(log_config.txn_info_logging);
+
+    let init_result = if log_config.filename.is_empty() {
+        match log_config.format {
+            LogFormat::Text => logger::init_log(
+                logger::text_format(logger::term_writer(), log_config.enable_timestamp),
+                log_config.level,
+                true,
+                true,
+                vec![],
+                0,
+            ),
+            LogFormat::Json => logger::init_log(
+                logger::json_format(logger::term_writer(), log_config.enable_timestamp),
+                log_config.level,
+                true,
+                true,
+                vec![],
+                0,
+            ),
+        }
+    } else {
+        let writer = logger::file_writer(
+            &log_config.filename,
+            log_config.max_size,
+            log_config.max_backups,
+            log_config.max_days,
+            rename_log_by_timestamp,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to initialize TiFlash Columnar Hub log file {}: {}",
+                log_config.filename, err
+            )
+        });
+        match log_config.format {
+            LogFormat::Text => logger::init_log(
+                logger::text_format(writer, log_config.enable_timestamp),
+                log_config.level,
+                true,
+                true,
+                vec![],
+                0,
+            ),
+            LogFormat::Json => logger::init_log(
+                logger::json_format(writer, log_config.enable_timestamp),
+                log_config.level,
+                true,
+                true,
+                vec![],
+                0,
+            ),
+        }
+    };
+
+    if let Err(err) = init_result {
+        panic!("failed to initialize TiFlash Columnar Hub logger: {}", err);
+    }
+}
+
 fn build_cli_app<'a, 'b>() -> App<'a, 'b> {
     App::new("TiFlash Columnar Hub")
         .arg(
@@ -284,6 +472,19 @@ fn build_cli_app<'a, 'b>() -> App<'a, 'b> {
                 .takes_value(true),
         )
         .arg(Arg::with_name("config-check").long("config-check"))
+        .arg(
+            Arg::with_name("log-level")
+                .short("L")
+                .long("log-level")
+                .alias("log")
+                .takes_value(true),
+        )
+        .arg(
+            Arg::with_name("log-file")
+                .short("f")
+                .long("log-file")
+                .takes_value(true),
+        )
         .arg(
             Arg::with_name("data-dir")
                 .short("s")
@@ -372,6 +573,11 @@ fn is_known_value_arg(arg: &str) -> bool {
     matches!(
         arg,
         "-C" | "--config"
+            | "-L"
+            | "--log-level"
+            | "--log"
+            | "-f"
+            | "--log-file"
             | "-s"
             | "--data-dir"
             | "--pd-endpoints"
@@ -399,6 +605,9 @@ fn is_known_flag_arg(arg: &str) -> bool {
 fn has_known_value_assignment(arg: &str) -> bool {
     [
         "--config=",
+        "--log-level=",
+        "--log=",
+        "--log-file=",
         "--data-dir=",
         "--pd-endpoints=",
         "--ca-path=",
@@ -744,6 +953,22 @@ fn sanitize_proxy_args(raw_args: &[&str]) -> Vec<String> {
                 continue;
             }
         }
+        if let Some(value) = arg.strip_prefix("-L") {
+            if !value.is_empty() {
+                sanitized.push("-L".to_owned());
+                sanitized.push(value.to_owned());
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(value) = arg.strip_prefix("-f") {
+            if !value.is_empty() {
+                sanitized.push("-f".to_owned());
+                sanitized.push(value.to_owned());
+                i += 1;
+                continue;
+            }
+        }
 
         i += 1;
         if i < raw_args.len() && !raw_args[i].starts_with('-') {
@@ -898,6 +1123,7 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
 
     let mut config = load_config(matches.value_of_os("config"));
     let init_only = overwrite_config_with_cmd_args(&mut config, &matches);
+    init_hub_logger(&config);
     config.security.override_from_env();
     config.dfs.override_from_env();
     config.pd.validate().unwrap();
@@ -1047,6 +1273,9 @@ mod tests {
     fn test_sanitize_proxy_args_keeps_store_registration_args() {
         let args = [
             "hub",
+            "--log-file=/tmp/hub.log",
+            "-L",
+            "debug",
             "--engine-addr",
             "1.1.1.1:3930",
             "--advertise-status-addr=2.2.2.2:20292",
@@ -1057,6 +1286,9 @@ mod tests {
             "ignored",
         ];
         let sanitized = sanitize_proxy_args(&args);
+        assert!(sanitized.contains(&"--log-file=/tmp/hub.log".to_owned()));
+        assert!(sanitized.contains(&"-L".to_owned()));
+        assert!(sanitized.contains(&"debug".to_owned()));
         assert!(sanitized.contains(&"--engine-addr".to_owned()));
         assert!(sanitized.contains(&"1.1.1.1:3930".to_owned()));
         assert!(sanitized.contains(&"--advertise-status-addr=2.2.2.2:20292".to_owned()));
@@ -1070,6 +1302,10 @@ mod tests {
     fn test_overwrite_config_with_cmd_args_for_store_registration() {
         let matches = parse_matches(&[
             "hub",
+            "--log-file",
+            "/tmp/hub.log",
+            "--log-level",
+            "warn",
             "--engine-addr",
             "1.1.1.1:3930",
             "--advertise-status-addr",
@@ -1087,6 +1323,8 @@ mod tests {
         let init_only = overwrite_config_with_cmd_args(&mut config, &matches);
 
         assert!(!init_only);
+        assert_eq!(config.log.file.filename, "/tmp/hub.log");
+        assert_eq!(config.log.level, "warn");
         assert_eq!(config.server.engine_addr, "1.1.1.1:3930");
         assert_eq!(config.server.advertise_status_addr, "2.2.2.2:20292");
         assert_eq!(config.server.engine_version, "v9");
@@ -1097,6 +1335,70 @@ mod tests {
             config.server.labels.get("engine").unwrap(),
             "tiflash_compute"
         );
+    }
+
+    #[test]
+    fn test_resolve_hub_log_config_uses_legacy_fields() {
+        let config: ConfigFile = toml::from_str(
+            r#"
+log-file = "/tmp/tiflash-proxy.log"
+log-level = "debug"
+"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_hub_log_config(&config);
+        assert_eq!(resolved.filename, "/tmp/tiflash-proxy.log");
+        assert_eq!(resolved.level, slog::Level::Debug);
+        assert_eq!(resolved.format, LogFormat::Text);
+    }
+
+    #[test]
+    fn test_resolve_hub_log_config_prefers_nested_log_config() {
+        let config: ConfigFile = toml::from_str(
+            r#"
+log-file = "/tmp/legacy.log"
+log-level = "warn"
+log-format = "json"
+log-rotation-size = "1024MiB"
+
+[log]
+level = "error"
+format = "text"
+enable-timestamp = false
+
+[log.file]
+filename = "/tmp/nested.log"
+max-size = 512
+max-days = 3
+max-backups = 7
+"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_hub_log_config(&config);
+        assert_eq!(resolved.filename, "/tmp/nested.log");
+        assert_eq!(resolved.level, slog::Level::Error);
+        assert_eq!(resolved.format, LogFormat::Text);
+        assert!(!resolved.enable_timestamp);
+        assert_eq!(resolved.max_size, 512);
+        assert_eq!(resolved.max_days, 3);
+        assert_eq!(resolved.max_backups, 7);
+    }
+
+    #[test]
+    fn test_resolve_hub_log_config_uses_legacy_rotation_when_nested_default() {
+        let config: ConfigFile = toml::from_str(
+            r#"
+log-file = "/tmp/legacy.log"
+log-rotation-size = "1024MiB"
+"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_hub_log_config(&config);
+        assert_eq!(resolved.filename, "/tmp/legacy.log");
+        assert_eq!(resolved.max_size, 1024);
     }
 
     #[test]

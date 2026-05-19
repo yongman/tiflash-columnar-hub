@@ -45,7 +45,7 @@ use quick_cache::{
 use security::SecurityManager;
 use thiserror::Error;
 use tikv_util::{
-    config::AbsoluteOrPercentSize, error, info, memory::MemoryLimiter, sys::SysQuota, time::Instant,
+    config::AbsoluteOrPercentSize, memory::MemoryLimiter, sys::SysQuota, time::Instant,
 };
 use tipb::ColumnInfo;
 
@@ -57,6 +57,7 @@ const BACKOFF_RETRY_COUNT: usize = 5;
 
 const SNAPSHOT_CACHE_SIZE: usize = 10240; // 10k shards
 const SNAPSHOT_CACHE_CAP: u64 = 1024 * 1024 * 1024; // 1GB snapshot size with memtable
+const SNAPSHOT_CACHE_CAPABILITY_HEADER: &str = "x-cse-snapshot-cache-version";
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -177,6 +178,7 @@ pub struct CloudHelper {
     fts_delta_cache: FtsDeltaCache,
     block_cache: BlockCache,
     snapshot_cache: SnapCache,
+    snapshot_cache_capable_stores: Arc<DashMap<u64, ()>>,
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -223,6 +225,7 @@ impl CloudHelper {
             64 * 1024,
         );
         let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
+        let snapshot_cache_capable_stores = Arc::new(DashMap::new());
 
         // Create a long-lived HTTP client for connection reuse
         let http_client = {
@@ -241,6 +244,7 @@ impl CloudHelper {
             fts_delta_cache,
             block_cache,
             snapshot_cache,
+            snapshot_cache_capable_stores,
             meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
@@ -355,6 +359,7 @@ impl CloudHelper {
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
         let snap_cache = self.snapshot_cache.clone();
+        let snap_cache_capable_stores = self.snapshot_cache_capable_stores.clone();
         let meta_file_cache = self.meta_file_cache.clone();
         let columnar_file_cache = self.columnar_file_cache.clone();
         let fts_cache = self.fts_cache.clone();
@@ -371,6 +376,7 @@ impl CloudHelper {
                 vector_index_cache,
                 columnar_file_cache,
                 snap_cache,
+                snap_cache_capable_stores,
                 meta_file_cache,
                 schema_files,
                 txn_mgr,
@@ -379,6 +385,7 @@ impl CloudHelper {
                 fts_delta_cache,
                 shard_id,
                 shard_ver,
+                start_ts,
                 &tables_clone,
                 &master_key,
                 fts_query_info_clone,
@@ -504,6 +511,7 @@ async fn request_snapshot_from_leader(
     vector_index_cache: VectorIndexCache,
     columnar_file_cache: ColumnarFileCache,
     snap_cache: SnapCache,
+    snap_cache_capable_stores: Arc<DashMap<u64, ()>>,
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
@@ -512,6 +520,7 @@ async fn request_snapshot_from_leader(
     fts_delta_cache: FtsDeltaCache,
     shard_id: u64,
     shard_ver: u64,
+    start_ts: u64,
     tables: &[TableCtx],
     master_key: &MasterKey,
     fts_query_info: tipb::FtsQueryInfo,
@@ -567,12 +576,18 @@ async fn request_snapshot_from_leader(
 
         // Try to get snapshot from local cache first.
         let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id);
-        let snap_entry = snap_cache.get(&snap_cache_key);
+        let store_id = store.as_ref().unwrap().get_id();
+        let snap_cache_supported = snap_cache_capable_stores.contains_key(&store_id);
+        let snap_entry = if snap_cache_supported {
+            snap_cache.get(&snap_cache_key)
+        } else {
+            None
+        };
         let mut uri_str = format!(
             "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
             store.as_ref().unwrap().status_address,
             shard_id,
-            u64::MAX, // use u64::MAX to avoid snapshot cache data loss
+            start_ts,
             shard_ver,
             start_key,
             end_key
@@ -593,7 +608,20 @@ async fn request_snapshot_from_leader(
         let uri = security_mgr.build_uri(&uri_str).unwrap();
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(&http_client, req).await {
-            Ok((resp, cache_valid)) => {
+            Ok((resp, cache_valid, server_supports_snap_cache)) => {
+                if server_supports_snap_cache {
+                    snap_cache_capable_stores.insert(store_id, ());
+                } else if snap_cache_supported {
+                    snap_cache_capable_stores.remove(&store_id);
+                    if cache_valid {
+                        warn!(
+                            "{} store does not support snapshot cache but returned cache valid, ignore cache and retry, uri: {}",
+                            tag, uri_str
+                        );
+                        tokio::time::sleep(next_delay).await;
+                        continue;
+                    }
+                }
                 let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
                 delegate_resp.merge_from_bytes(&snap_data).unwrap();
@@ -669,7 +697,7 @@ async fn request_snapshot_from_leader(
                 )
                 .await?;
                 // Fill cache if not hit.
-                if !cache_valid {
+                if !cache_valid && server_supports_snap_cache {
                     snap_cache.insert(
                         SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
                         SnapCacheEntry {
@@ -702,11 +730,23 @@ async fn request_snapshot_from_leader(
 async fn send_req_to_store(
     http_client: &security::HttpClient,
     req: Request<Body>,
-) -> Result<(Bytes, bool /* cache valid */), Error> {
+) -> Result<
+    (
+        Bytes,
+        bool, // cache valid
+        bool, // cache supported
+    ),
+    Error,
+> {
     let uri = req.uri().clone();
     let resp = http_client.request(req).await?;
+    let cache_supported = resp
+        .headers()
+        .get(SNAPSHOT_CACHE_CAPABILITY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        == Some("1");
     if resp.status() == hyper::StatusCode::NOT_MODIFIED {
-        return Ok((Bytes::new(), true));
+        return Ok((Bytes::new(), true, cache_supported));
     }
     if !resp.status().is_success() {
         let status = resp.status();
@@ -714,7 +754,7 @@ async fn send_req_to_store(
         return Err(Error::Other(format!("{:?} {:?}: {:?}", uri, status, body)));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
-        Ok(body) => Ok((body, false)),
+        Ok(body) => Ok((body, false, cache_supported)),
         Err(e) => Err(Error::Other(format!("{:?}", e))),
     }
 }

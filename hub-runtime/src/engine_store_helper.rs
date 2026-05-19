@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicPtr, Ordering};
+
 use crate::{
     interfaces_ffi::{
         BaseBuffView, EngineStoreServerHelper, EngineStoreServerStatus, MsgPBType,
@@ -7,19 +9,17 @@ use crate::{
     UnwrapExternCFunc,
 };
 
-static mut ENGINE_STORE_SERVER_HELPER_PTR: isize = 0;
+static ENGINE_STORE_SERVER_HELPER_PTR: AtomicPtr<EngineStoreServerHelper> =
+    AtomicPtr::new(std::ptr::null_mut());
 
 pub fn init_engine_store_server_helper(ptr: *const u8) {
-    unsafe {
-        ENGINE_STORE_SERVER_HELPER_PTR = ptr as isize;
-    }
+    ENGINE_STORE_SERVER_HELPER_PTR.store(ptr as *mut EngineStoreServerHelper, Ordering::Release);
 }
 
 pub fn get_engine_store_server_helper() -> &'static EngineStoreServerHelper {
-    unsafe {
-        assert_ne!(ENGINE_STORE_SERVER_HELPER_PTR, 0);
-        &*(ENGINE_STORE_SERVER_HELPER_PTR as *const EngineStoreServerHelper)
-    }
+    let ptr = ENGINE_STORE_SERVER_HELPER_PTR.load(Ordering::Acquire);
+    assert!(!ptr.is_null());
+    unsafe { &*(ptr as *const EngineStoreServerHelper) }
 }
 
 unsafe impl Sync for EngineStoreServerHelper {}

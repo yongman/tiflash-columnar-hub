@@ -1,7 +1,20 @@
-extern crate slog_global;
+macro_rules! error {
+    ($($args:tt)+) => {{
+        ::slog::error!(&**::slog_global::borrow_global(), $($args)+)
+    }};
+}
 
-#[macro_use]
-extern crate tikv_util;
+macro_rules! warn {
+    ($($args:tt)+) => {{
+        ::slog::warn!(&**::slog_global::borrow_global(), $($args)+)
+    }};
+}
+
+macro_rules! info {
+    ($($args:tt)+) => {{
+        ::slog::info!(&**::slog_global::borrow_global(), $($args)+)
+    }};
+}
 
 mod basic_ffi_impls;
 mod cloud_helper;

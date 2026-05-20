@@ -55,15 +55,16 @@ use crate::{
         SSTReaderInterfaces,
     },
     server_info::ffi_server_info,
+    status_server::HubStatusServer,
 };
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct StorageConfig {
     data_dir: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct ServerConfig {
     engine_addr: String,
@@ -91,14 +92,14 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct RaftstoreConfig {
     snap_handle_pool_size: usize,
     apply_low_priority_pool_size: usize,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct HubLogFileConfig {
     filename: String,
@@ -118,7 +119,7 @@ impl Default for HubLogFileConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct HubLogConfig {
     level: String,
@@ -140,7 +141,7 @@ impl Default for HubLogConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct ConfigFile {
     pd: PdConfig,
@@ -383,6 +384,22 @@ fn resolve_hub_log_config(config: &ConfigFile) -> ResolvedHubLogConfig {
         max_days: config.log.file.max_days,
         max_backups: config.log.file.max_backups,
     }
+}
+
+fn build_status_config_json(config: &ConfigFile) -> Arc<String> {
+    let mut status_config = config.clone();
+    status_config.dfs.s3_key_id.clear();
+    status_config.dfs.s3_secret_key.clear();
+    status_config.dfs.azure.connection_string.clear();
+    status_config.dfs.azure.account_key.clear();
+    Arc::new(
+        serde_json::to_string_pretty(&status_config).unwrap_or_else(|err| {
+            panic!(
+                "failed to serialize TiFlash Columnar Hub status config: {}",
+                err
+            )
+        }),
+    )
 }
 
 fn rename_log_by_timestamp(path: &Path) -> io::Result<PathBuf> {
@@ -1136,7 +1153,7 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
     let security_mgr = Arc::new(SecurityManager::new(&config.security).unwrap());
     let env = Arc::new(EnvBuilder::new().cq_count(1).name_prefix("pd").build());
     let pd_client: Arc<dyn PdClient> =
-        Arc::new(RpcClient::new(&config.pd, Some(env), security_mgr).unwrap());
+        Arc::new(RpcClient::new(&config.pd, Some(env), security_mgr.clone()).unwrap());
     let dfs = build_dfs(&config, pd_client.clone());
     let master_key = tokio::runtime::Runtime::new()
         .unwrap()
@@ -1176,6 +1193,7 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
         init_only,
     })
     .unwrap_or_default();
+    let status_config_json = build_status_config_json(&config);
     let mut heartbeat_context: Option<(u64, u32)> = None;
     let heartbeat_shutdown = Arc::new(AtomicBool::new(false));
     let mut heartbeat_handle: Option<thread::JoinHandle<()>> = None;
@@ -1208,13 +1226,31 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
         config.fts_delta_cache.clone(),
         config.block_cache_size,
     );
-    let hub = ColumnarHub::new(
-        AtomicU8::new(RaftProxyStatus::Idle as u8),
-        cloud_helper,
-        hub_config_str,
-    );
+    let hub_status = Arc::new(AtomicU8::new(RaftProxyStatus::Idle as u8));
+    let hub = ColumnarHub::new(hub_status.clone(), cloud_helper, hub_config_str);
     let mut ffi_helper = build_hub_ffi_helper(&hub);
     helper.set_proxy(&mut ffi_helper);
+    let mut status_server = if config.server.status_addr.is_empty() {
+        None
+    } else {
+        let mut server =
+            HubStatusServer::new(security_mgr.clone(), hub_status.clone(), status_config_json)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "failed to initialize TiFlash Columnar Hub status server: {}",
+                        err
+                    )
+                });
+        server
+            .start(config.server.status_addr.clone())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "failed to start TiFlash Columnar Hub status server: {}",
+                    err
+                )
+            });
+        Some(server)
+    };
 
     while matches!(
         helper.handle_get_engine_store_server_status(),
@@ -1258,6 +1294,9 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
 
     if let Some(handle) = heartbeat_handle.take() {
         let _ = handle.join();
+    }
+    if let Some(server) = status_server.take() {
+        server.stop();
     }
 }
 

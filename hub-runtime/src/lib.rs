@@ -24,8 +24,10 @@ mod engine_store_helper;
 mod hub;
 mod interfaces;
 mod metrics;
+mod profile;
 mod run;
 mod server_info;
+mod status_server;
 
 pub use self::{
     basic_ffi_impls::*, cloud_helper::*, domain_impls::*, hub::*,

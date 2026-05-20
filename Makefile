@@ -28,15 +28,15 @@ endif
 .PHONY: debug release build clean
 
 build:
-	cargo build --manifest-path hub-runtime/Cargo.toml $(PROFILE_FLAG) $(FEATURE_ARGS)
+	cargo build --locked --manifest-path hub-runtime/Cargo.toml $(PROFILE_FLAG) $(FEATURE_ARGS)
 
 debug: export PROXY_PROFILE=debug
 debug:
-	cargo build --manifest-path hub-runtime/Cargo.toml $(FEATURE_ARGS)
+	cargo build --locked --manifest-path hub-runtime/Cargo.toml $(FEATURE_ARGS)
 
 release: export PROXY_PROFILE=release
 release:
-	cargo build --manifest-path hub-runtime/Cargo.toml --release $(FEATURE_ARGS)
+	cargo build --locked --manifest-path hub-runtime/Cargo.toml --release $(FEATURE_ARGS)
 
 clean:
 	cargo clean --manifest-path hub-runtime/Cargo.toml

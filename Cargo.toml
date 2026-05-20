@@ -2,6 +2,17 @@
 members = ["hub-runtime"]
 resolver = "2"
 
+[workspace.dependencies]
+api_version = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc" }
+builtin_dfs = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc" }
+cloud_encryption = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc" }
+keys = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc" }
+kvengine = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc" }
+kvenginepb = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc" }
+pd_client = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc", default-features = false }
+security = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc", default-features = false }
+tikv_util = { git = "https://github.com/tidbcloud/cloud-storage-engine.git", rev = "4c6c86fe9ea08045ba9ba80fae435bc4fc8de9bc" }
+
 [patch.crates-io]
 raft = { git = "https://github.com/tikv/raft-rs", branch = "master" }
 raft-proto = { git = "https://github.com/tikv/raft-rs", branch = "master" }
@@ -9,6 +20,7 @@ protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 fs2 = { git = "https://github.com/tikv/fs2-rs", branch = "tikv" }
 sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
+tokio-executor = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 lindera = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24" }
 tantivy = { git = "https://github.com/breezewish/tikv-tantivy.git", branch = "patch-0.22.1" }
 
@@ -17,3 +29,11 @@ kvproto = { git = "ssh://git@github.com/pingcap/kvproto.git", rev = "02dc8a9dc01
 
 [patch."https://github.com/pingcap/tipb.git"]
 tipb = { git = "ssh://git@github.com/pingcap/tipb.git", rev = "9fd33ded6f2c94633e601104cde26f2bdb5147d5" }
+
+[patch."https://github.com/tidbcloud/cloud-storage-engine.git"]
+# cloud-storage-engine's generated workspace-hack currently forces
+# tikv-jemalloc-* into every consumer. That is fine for standalone
+# binaries, but this repository builds a cdylib that is loaded into the
+# TiFlash process, so re-exporting another malloc/free implementation
+# from the shared object causes allocator conflicts at runtime.
+workspace-hack = { path = "workspace-hack" }

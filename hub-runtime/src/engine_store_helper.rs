@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::{
     interfaces_ffi::{
-        BaseBuffView, EngineStoreServerHelper, EngineStoreServerStatus, MsgPBType,
+        BaseBuffView, EngineStoreServerHelper, EngineStoreServerStatus, HttpRequestRes, MsgPBType,
         RaftStoreProxyFFIHelper, RawCppStringPtr, RawVoidPtr, RAFT_STORE_PROXY_MAGIC_NUMBER,
         RAFT_STORE_PROXY_VERSION,
     },
@@ -28,6 +28,14 @@ pub trait EngineStoreServerHelperExt {
     fn check(&self);
     fn set_proxy(&self, proxy: &mut RaftStoreProxyFFIHelper);
     fn handle_get_engine_store_server_status(&self) -> EngineStoreServerStatus;
+    fn handle_http_request(
+        &self,
+        path: &str,
+        query: Option<&str>,
+        body: &[u8],
+    ) -> Option<HttpRequestRes>;
+    fn check_http_uri_available(&self, path: &str) -> bool;
+    fn get_config(&self, full: bool) -> Option<Vec<u8>>;
     fn gen_cpp_string(&self, data: &[u8]) -> RawCppStringPtr;
     fn set_pb_msg_by_bytes(&self, type_: MsgPBType, ptr: RawVoidPtr, buff: BaseBuffView);
 }
@@ -46,6 +54,36 @@ impl EngineStoreServerHelperExt for EngineStoreServerHelper {
 
     fn handle_get_engine_store_server_status(&self) -> EngineStoreServerStatus {
         unsafe { self.fn_handle_get_engine_store_server_status.into_inner()(self.inner) }
+    }
+
+    fn handle_http_request(
+        &self,
+        path: &str,
+        query: Option<&str>,
+        body: &[u8],
+    ) -> Option<HttpRequestRes> {
+        let query = query.map_or(
+            BaseBuffView {
+                data: std::ptr::null(),
+                len: 0,
+            },
+            |s| s.as_bytes().into(),
+        );
+        self.fn_handle_http_request
+            .map(|func| unsafe { func(self.inner, path.as_bytes().into(), query, body.into()) })
+    }
+
+    fn check_http_uri_available(&self, path: &str) -> bool {
+        self.fn_check_http_uri_available
+            .map(|func| unsafe { func(path.as_bytes().into()) != 0 })
+            .unwrap_or(false)
+    }
+
+    fn get_config(&self, full: bool) -> Option<Vec<u8>> {
+        self.fn_get_config.map(|func| unsafe {
+            let config = func(self.inner, full.into());
+            config.view.to_slice().to_vec()
+        })
     }
 
     fn gen_cpp_string(&self, data: &[u8]) -> RawCppStringPtr {

@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
 
 use crate::{
     cloud_helper::CloudHelper,
@@ -8,13 +11,13 @@ use crate::{
 /// Thin runtime host for the columnar-only hub component.
 /// It only keeps status, config summary, and the kvengine-backed cloud helper.
 pub struct ColumnarHub {
-    status: AtomicU8,
+    status: Arc<AtomicU8>,
     pub cloud_helper: CloudHelper,
     hub_config_str: String,
 }
 
 impl ColumnarHub {
-    pub fn new(status: AtomicU8, cloud_helper: CloudHelper, hub_config_str: String) -> Self {
+    pub fn new(status: Arc<AtomicU8>, cloud_helper: CloudHelper, hub_config_str: String) -> Self {
         Self {
             status,
             cloud_helper,
@@ -32,6 +35,10 @@ impl ColumnarHub {
 
     pub fn set_status(&self, status: RaftProxyStatus) {
         self.status.store(status as u8, Ordering::SeqCst);
+    }
+
+    pub fn status_handle(&self) -> Arc<AtomicU8> {
+        self.status.clone()
     }
 }
 

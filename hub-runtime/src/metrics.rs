@@ -27,4 +27,11 @@ lazy_static! {
         "Count of columnar fetch snapshot retry",
     )
     .unwrap();
+    pub static ref STATUS_SERVER_REQUEST_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_status_server_proxy_request_duration_seconds",
+        "Bucketed histogram of TiKV status server request duration",
+        &["method", "path"],
+        exponential_buckets(0.0001, 2.0, 24).unwrap()
+    )
+    .unwrap();
 }

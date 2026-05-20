@@ -1,3 +1,17 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 use std::{
     collections::BTreeMap,
     ffi::{CStr, OsStr},
@@ -92,13 +106,6 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "kebab-case")]
-struct RaftstoreConfig {
-    snap_handle_pool_size: usize,
-    apply_low_priority_pool_size: usize,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct HubLogFileConfig {
@@ -148,7 +155,6 @@ struct ConfigFile {
     security: SecurityConfig,
     storage: StorageConfig,
     server: ServerConfig,
-    raftstore: RaftstoreConfig,
     dfs: DFSConfig,
     ia: IaConfig,
     vector_index: VectorIndexConfig,
@@ -177,13 +183,6 @@ struct ResolvedHubLogConfig {
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
-struct HubRaftstoreSummary {
-    snap_handle_pool_size: usize,
-    apply_low_priority_pool_size: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
 struct HubServerSummary<'a> {
     engine_addr: &'a str,
 }
@@ -191,7 +190,6 @@ struct HubServerSummary<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct HubConfigSummary<'a> {
-    raftstore: HubRaftstoreSummary,
     server: HubServerSummary<'a>,
     pd_endpoints: &'a [String],
     data_dir: &'a str,
@@ -1181,10 +1179,6 @@ pub unsafe fn run_proxy(argc: c_int, argv: *const *const c_char, helper_ptr: *co
     });
     let data_dir_str = data_dir.to_string_lossy().to_string();
     let hub_config_str = serde_json::to_string(&HubConfigSummary {
-        raftstore: HubRaftstoreSummary {
-            snap_handle_pool_size: config.raftstore.snap_handle_pool_size,
-            apply_low_priority_pool_size: config.raftstore.apply_low_priority_pool_size,
-        },
         server: HubServerSummary {
             engine_addr: resolve_engine_addr(&config),
         },
@@ -1470,12 +1464,8 @@ log-rotation-size = "1024MiB"
     }
 
     #[test]
-    fn test_hub_config_summary_keeps_proxy_shape() {
+    fn test_hub_config_summary_omits_raftstore_and_keeps_proxy_shape() {
         let value = serde_json::to_value(HubConfigSummary {
-            raftstore: HubRaftstoreSummary {
-                snap_handle_pool_size: 3,
-                apply_low_priority_pool_size: 8,
-            },
             server: HubServerSummary {
                 engine_addr: "1.1.1.1:3930",
             },
@@ -1485,14 +1475,7 @@ log-rotation-size = "1024MiB"
         })
         .unwrap();
 
-        assert_eq!(
-            value["raftstore"]["snap-handle-pool-size"].as_u64(),
-            Some(3)
-        );
-        assert_eq!(
-            value["raftstore"]["apply-low-priority-pool-size"].as_u64(),
-            Some(8)
-        );
+        assert!(value.get("raftstore").is_none());
         assert_eq!(
             value["server"]["engine-addr"].as_str(),
             Some("1.1.1.1:3930")
